@@ -1,0 +1,73 @@
+name: build-lavender
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src/edk2-lavender
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential uuid-dev iasl git nasm \
+            python3 python3-setuptools gcc-aarch64-linux-gnu abootimg
+
+      - name: Clone EDK2 (pinned to an older release)
+        working-directory: src
+        run: |
+          git clone --depth 1 --branch edk2-stable201911 https://github.com/tianocore/edk2.git
+          cd edk2
+          git submodule update --init --recursive --depth 1
+          cd ..
+          git clone https://github.com/tianocore/edk2-platforms.git
+
+      - name: Disable -Werror in BaseTools
+        working-directory: src/edk2
+        run: |
+          grep -rl -- "-Werror" BaseTools/Source/C | xargs -r sed -i 's/-Werror/-Wno-error/g'
+          echo "remaining -Werror:"
+          grep -rn -- "-Werror" BaseTools/Source/C || echo "none"
+
+      - name: Build EDK2 BaseTools
+        working-directory: src/edk2
+        run: make -C BaseTools
+
+      - name: Fix ucs-2 codec for newer Python
+        working-directory: src/edk2
+        run: |
+          grep -rl "'ucs-2'" BaseTools/Source/Python || { echo "no ucs-2 references found"; exit 1; }
+          grep -rl "'ucs-2'" BaseTools/Source/Python | xargs sed -i "s/'ucs-2'/'utf-16'/g"
+          grep -rn "'ucs-2'" BaseTools/Source/Python || echo "ucs-2 replaced"
+
+      - name: Strip missing Qualcomm driver blocks from FDF
+        working-directory: src/edk2-lavender/RedmiNote7Pkg
+        run: |
+          python3 - <<'EOF'
+          import re
+          path = 'RedmiNote7Pkg.fdf'
+          src = open(path, newline='').read()
+          pat = re.compile(r'[ \t]*(?:#[^\r\n]*\r?\n[ \t]*)*FILE DRIVER = [^{]*\{[^}]*?RedmiNote7Pkg/Binary/[^}]*\}[ \t]*\r?\n', re.S)
+          n = len(pat.findall(src))
+          print("blocks found:", n)
+          assert n == 62, f"expected 62 blocks, found {n}"
+          out = pat.sub('', src)
+          assert 'RedmiNote7Pkg/Binary/' not in out, "Binary refs remain"
+          open(path, 'w', newline='').write(out)
+          print("FDF written, size", len(out))
+          EOF
+
+      - name: Build Redmi Note 7 image
+        working-directory: src/edk2-lavender
+        run: ./build.sh
+
+      - name: Upload uefi.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: uefi-img
+          path: src/edk2-lavender/uefi.img
+          if-no-files-found: error
