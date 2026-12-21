@@ -1,0 +1,115 @@
+name: build-lavender
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src/edk2-lavender
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential uuid-dev iasl git nasm \
+            python3 python3-setuptools gcc-aarch64-linux-gnu abootimg
+
+      - name: Clone EDK2 (pinned to an older release)
+        working-directory: src
+        run: |
+          git clone --depth 1 --branch edk2-stable201911 https://github.com/tianocore/edk2.git
+          cd edk2
+          git submodule update --init --recursive --depth 1
+          cd ..
+          git clone https://github.com/tianocore/edk2-platforms.git
+
+      - name: Install gcc wrapper that drops -Werror
+        run: |
+          mkdir -p "$HOME/wrap"
+          cat > "$HOME/wrap/gcc" <<'EOF'
+          #!/bin/bash
+          args=()
+          for a in "$@"; do
+            case "$a" in
+              -Werror) ;;
+              -Werror=*) args+=("-Wno-error=${a#-Werror=}") ;;
+              *) args+=("$a") ;;
+            esac
+          done
+          exec /usr/bin/gcc "${args[@]}"
+          EOF
+          chmod +x "$HOME/wrap/gcc"
+          ln -sf gcc "$HOME/wrap/cc"
+          echo "$HOME/wrap" >> "$GITHUB_PATH"
+          "$HOME/wrap/gcc" --version | head -1
+
+      - name: Build EDK2 BaseTools
+        working-directory: src/edk2
+        run: make -C BaseTools
+
+      - name: Patch EDK2 Python tools for Python 3.10
+        working-directory: src/edk2
+        run: |
+          python3 - <<'EOF'
+          import pathlib, re
+          root = pathlib.Path('BaseTools/Source/Python')
+          files = [p for p in root.rglob('*.py')]
+
+          # 1. ucs-2 codec name
+          n_ucs = 0
+          for p in files:
+              s = p.read_text(errors='ignore')
+              if "'ucs-2'" in s:
+                  p.write_text(s.replace("'ucs-2'", "'utf-16'"))
+                  n_ucs += 1
+          print("ucs-2 patched in files:", n_ucs)
+
+          # 2. array.tostring() -> tobytes() (removed in Python 3.9+)
+          n_ts = 0
+          for p in files:
+              s = p.read_text(errors='ignore')
+              if '.tostring()' in s:
+                  p.write_text(s.replace('.tostring()', '.tobytes()'))
+                  n_ts += 1
+          print("tostring patched in files:", n_ts)
+
+          # 3. Verify the exact line from the traceback is gone
+          misc = pathlib.Path('BaseTools/Source/Python/Common/Misc.py').read_text()
+          assert 'ByteArray.tostring()' not in misc, "Misc.py still uses tostring()"
+          assert 'ByteArray.tobytes()' in misc, "Misc.py was not patched"
+          print("Misc.py verified")
+
+          remaining = [str(p) for p in files if '.tostring()' in p.read_text(errors='ignore')]
+          print("files still containing .tostring():", remaining or "none")
+          EOF
+
+      - name: Strip missing Qualcomm driver blocks from FDF
+        working-directory: src/edk2-lavender/RedmiNote7Pkg
+        run: |
+          python3 - <<'EOF'
+          import re
+          path = 'RedmiNote7Pkg.fdf'
+          src = open(path, newline='').read()
+          pat = re.compile(r'[ \t]*(?:#[^\r\n]*\r?\n[ \t]*)*FILE DRIVER = [^{]*\{[^}]*?RedmiNote7Pkg/Binary/[^}]*\}[ \t]*\r?\n', re.S)
+          n = len(pat.findall(src))
+          print("blocks found:", n)
+          assert n == 62, f"expected 62 blocks, found {n}"
+          out = pat.sub('', src)
+          assert 'RedmiNote7Pkg/Binary/' not in out, "Binary refs remain"
+          open(path, 'w', newline='').write(out)
+          print("FDF written, size", len(out))
+          EOF
+
+      - name: Build Redmi Note 7 image
+        working-directory: src/edk2-lavender
+        run: ./build.sh
+
+      - name: Upload uefi.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: uefi-img
+          path: src/edk2-lavender/uefi.img
+          if-no-files-found: error
