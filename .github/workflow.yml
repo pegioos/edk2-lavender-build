@@ -1,0 +1,42 @@
+name: build-lavender
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src/edk2-lavender
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential uuid-dev iasl git nasm \
+            python3 python3-setuptools gcc-aarch64-linux-gnu abootimg
+
+      - name: Clone EDK2 (pinned to an older release that uses GCC5)
+        working-directory: src
+        run: |
+          git clone --depth 1 --branch edk2-stable201911 https://github.com/tianocore/edk2.git
+          cd edk2
+          git submodule update --init --recursive --depth 1
+          cd ..
+          git clone https://github.com/tianocore/edk2-platforms.git
+
+      - name: Build EDK2 BaseTools
+        working-directory: src/edk2
+        run: make -C BaseTools
+
+      - name: Build Redmi Note 7 image
+        working-directory: src/edk2-lavender
+        run: ./build.sh
+
+      - name: Upload uefi.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: uefi-img
+          path: src/edk2-lavender/uefi.img
+          if-no-files-found: error
